@@ -1551,6 +1551,8 @@
                 <option value="broker.hivemq.com">HiveMQ 公共服务器</option>
                 <option value="test.mosquitto.org">Mosquitto 测试服务器</option>
                 <option value="mqtt.eclipseprojects.io">Eclipse 测试服务器</option>
+                <option value="192.168.66.30">HA 本地 broker</option>
+                <option value="mqttyyc.top">mqttyyc.top（私有服务器）</option>
                 <option value="">自定义服务器</option>
               </select>
             </div>
@@ -1853,12 +1855,20 @@
     let reconnectStopped = false;
 
     // ============================================================
-    //  过时状态抑制：用户刚下发过 temp= 命令时，设备周期发布的
-    //  /status 可能还携带旧值（IR 发射有 180ms 防抖，ac.next 更新滞后）。
-    //  在确认窗口内只接受与本次命令一致的状态，旧值直接忽略，避免闪烁。
+    //  过时状态抑制（防止温度/模式“回跳闪烁”）
+    //
+    //  闪烁链路：面板点 −（23→22）后立刻把界面改成 22，而设备端
+    //  a) 收到指令先入 180ms 红外防抖队列，ac.next.degrees 仍是 23；
+    //  b) 每 10s 周期发布的 /status 心跳读的就是 ac.next；
+    //  c) 若该心跳在点击之前就已发出、却在点击之后才到达，面板就会
+    //     先显示 22 → 被旧值改回 23 → 等设备真正跟进后再变回 22。
+    //
+    //  对策：下发指令后进入“确认窗口”并置闩锁，窗口内只接受与期望
+    //  一致的状态；直到设备 /status 与期望完全吻合（闩锁释放）或
+    //  窗口超时，才恢复常态跟随。窗口取 12s（> 10s 心跳周期 + 抖动）。
     // ============================================================
     let pendingCmd = null;               // { temp, mode, speed, power, at }
-    const CMD_ACK_WINDOW_MS = 4000;      // 确认窗口 4 秒
+    const CMD_ACK_WINDOW_MS = 12000;     // 确认窗口 12 秒
 
     // 下发 temp= 系列命令前调用：记录期望状态
     function markPending() {
@@ -1882,9 +1892,34 @@
       return val === pendingCmd[key];
     }
 
+    // 设备 /status 已与期望完全一致 → 提前释放闩锁，恢复常态跟随。
+    // 注意：只有 /status（设备真实状态）才释放；/out 的指令回显不算确认。
+    function settlePending(power, mode, speed, degrees) {
+      if (!freshPending()) return false;
+      if (power === undefined || mode === undefined || speed === undefined || degrees === undefined) return false;
+      if (power !== pendingCmd.power) return false;
+      if (mode !== pendingCmd.mode) return false;
+      if (speed !== pendingCmd.speed) return false;
+      if (degrees !== pendingCmd.temp) return false;
+      pendingCmd = null;
+      return true;
+    }
+
     const $ = id => document.getElementById(id);
+    // 主题协议判定：
+    //   ac/esp32/* 或 ac/esp8266/*  → 旧版协议：<topic>/in 下发、<topic>/out 回执、<topic>/status 状态 JSON
+    //   其他主题（如 zhanghaompc/esp8266-ac-001）→ 模板协议：
+    //       <topic>/cmd/set 下发、<topic>/cmd/set/ack 回执、
+    //       <topic>/data 状态 JSON（含 dev/rssi/up/ts 与空调字段）、
+    //       <topic>/status 在线状态纯文本 online/offline（LWT 遗嘱）
+    function isTplTopic(topic) {
+      const t = String(topic || "").trim();
+      return t.length > 0 && t.indexOf("ac/esp32") !== 0 && t.indexOf("ac/esp8266") !== 0;
+    }
     const DEVICE_STATUS_TOPIC = () => cfg.topic + "/status";
-    const DEVICE_OUT_TOPIC = () => cfg.topic + "/out";
+    const DEVICE_DATA_TOPIC = () => cfg.topic + "/data";
+    const DEVICE_OUT_TOPIC = () => isTplTopic(cfg.topic) ? cfg.topic + "/cmd/set/ack" : cfg.topic + "/out";
+    const DEVICE_IN_TOPIC = () => isTplTopic(cfg.topic) ? cfg.topic + "/cmd/set" : cfg.topic + "/in";
     const DEVICE_TIMEOUT_MS = 30000;
     const pad2 = v => String(v).padStart(2, "0");
 
@@ -2338,10 +2373,77 @@
       if (!p) return;
       $("host").value = p;
       cfg.host = p;
-      if (p === "broker.hivemq.com") { $("port").value = cfg.tls ? 8884 : 1883; $("path").value = "/mqtt"; }
-      else if (p === "test.mosquitto.org") { $("port").value = cfg.tls ? 8081 : 1883; $("path").value = "/mqtt"; }
-      else if (p === "mqtt.eclipseprojects.io") { $("port").value = cfg.tls ? 443 : 1883; $("path").value = "/mqtt"; }
-      else { $("port").value = cfg.tls ? 8084 : 1883; $("path").value = "/mqtt"; }
+      if (p === "broker-cn.emqx.io") {
+        // EMQX 公共服务器：TLS，WebSocket 端口 8084
+        cfg.tls = true;
+        $("tlsSwitch").className = "switch on";
+        $("port").value = 8084;
+        $("path").value = "/mqtt";
+        $("username").value = "";
+        $("password").value = "";
+        cfg.username = "";
+        cfg.password = "";
+      }
+      else if (p === "broker.hivemq.com") {
+        cfg.tls = true;
+        $("tlsSwitch").className = "switch on";
+        $("port").value = cfg.tls ? 8884 : 1883;
+        $("path").value = "/mqtt";
+        $("username").value = "";
+        $("password").value = "";
+        cfg.username = "";
+        cfg.password = "";
+      }
+      else if (p === "test.mosquitto.org") {
+        cfg.tls = true;
+        $("tlsSwitch").className = "switch on";
+        $("port").value = cfg.tls ? 8081 : 1883;
+        $("path").value = "/mqtt";
+        $("username").value = "";
+        $("password").value = "";
+        cfg.username = "";
+        cfg.password = "";
+      }
+      else if (p === "mqtt.eclipseprojects.io") {
+        cfg.tls = true;
+        $("tlsSwitch").className = "switch on";
+        $("port").value = cfg.tls ? 443 : 1883;
+        $("path").value = "/mqtt";
+        $("username").value = "";
+        $("password").value = "";
+        cfg.username = "";
+        cfg.password = "";
+      }
+      else if (p === "192.168.66.30") {
+        // HA 本地 broker：非 TLS，WebSocket 端口 1884，用户名 ESP32AC
+        cfg.tls = false;
+        $("tlsSwitch").className = "switch";
+        $("port").value = 1884;
+        $("path").value = "/mqtt";
+        $("username").value = "ESP32AC";
+        $("password").value = "11122333";
+        cfg.username = "ESP32AC";
+        cfg.password = "11122333";
+      }
+      else if (p === "mqttyyc.top") {
+        // 私有 EMQX：TLS WebSocket 端口 8084 /mqtt，需账号认证。
+        // 页面托管在公开的 GitHub Pages 上，源码里不写密码：首次使用时在密码框输入
+        // （只保存在本机浏览器 localStorage，不会上传）。
+        cfg.tls = true;
+        $("tlsSwitch").className = "switch on";
+        $("port").value = 8084;
+        $("path").value = "/mqtt";
+        $("username").value = "zhanghaompc@gmail.com";
+        $("password").value = "";
+        $("password").placeholder = "输入 mqttyyc 密码（仅存本机）";
+        cfg.username = "zhanghaompc@gmail.com";
+        cfg.password = "";
+        // 主题为空或仍是占位符时，直接填本项目固件的模板前缀
+        const curTopic = ($("topic").value || "").trim();
+        if (!curTopic || curTopic.indexOf("xxxx") !== -1) {
+          $("topic").value = "zhanghaompc/esp8266-ac-001";
+        }
+      }
       saveCfg();
     }
 
@@ -2419,6 +2521,18 @@
     }
 
     function onDeviceStatus(msg) {
+      msg = String(msg || "").trim();
+      // 模板协议：<topic>/status 是在线状态纯文本（遗嘱 offline / 上线 online）
+      if (msg === "online") {
+        lastDeviceHeartbeat = Date.now();
+        setDeviceOnline(true);
+        return;
+      }
+      if (msg === "offline") {
+        lastDeviceHeartbeat = 0;
+        setDeviceOnline(false);
+        return;
+      }
       try {
         const j = JSON.parse(msg);
         if (typeof j.online === "boolean") {
@@ -2474,6 +2588,7 @@
       brokerConnectTime = 0;
       pendingFw = null;
       pendingUpdateCheck = false;
+      pendingCmd = null;
       timerItems = [];
       $("fwVer").textContent = "--";
       clearOtaUi();
@@ -2512,6 +2627,12 @@
           if (j.power !== undefined && guardPending("power", !!j.power)) powerOn = !!j.power;
           if (j.mode >= 0 && j.mode < MODES.length && guardPending("mode", j.mode)) modeIndex = j.mode;
           if (j.speed >= 0 && j.speed < SPEEDS.length && guardPending("speed", j.speed)) speedIndex = j.speed;
+          // 设备真实状态已与本次下发一致 → 结束确认窗口
+          if (j.power !== undefined && j.mode !== undefined && j.speed !== undefined &&
+            (j.degrees !== undefined || j.temp !== undefined)) {
+            settlePending(!!j.power, j.mode, j.speed,
+              Math.round(j.degrees !== undefined ? j.degrees : j.temp));
+          }
           if (j.protocol) protocolName = j.protocol;
           curTemp = j.temp !== undefined ? Number(j.temp).toFixed(1) : "--";
           curHumidity = j.humidity !== undefined ? Number(j.humidity).toFixed(1) : "--";
@@ -2543,6 +2664,8 @@
       } else if (msg.indexOf("protocol=") === 0) {
         protocolName = msg.substring(9);
         renderControls();
+      } else if (msg.indexOf("ota=disabled") === 0) {
+        clearOtaUi("设备固件未启用 OTA 升级");
       } else if (msg.indexOf("ota=found") === 0) {
         const v = msg.substring(10).trim();
         $("otaConfirmMsg").textContent = "发现新版本 v" + v + "，是否现在更新？";
@@ -2769,7 +2892,7 @@
         $("otaStatus").style.color = "var(--err)";
         return false;
       }
-      const fullTopic = topic + "/in";
+      const fullTopic = DEVICE_IN_TOPIC();
       client.publish(fullTopic, cmd);
       log(fullTopic + " : " + cmd);
       return true;
@@ -2905,6 +3028,7 @@
 
         client.subscribe(DEVICE_STATUS_TOPIC(), { qos: 0 });
         client.subscribe(DEVICE_OUT_TOPIC(), { qos: 0 });
+        if (isTplTopic(cfg.topic)) { client.subscribe(DEVICE_DATA_TOPIC(), { qos: 0 }); }
 
         setTimeout(function () { send("status"); }, 150);
         setTimeout(syncDeviceTime, 250);
@@ -2977,6 +3101,7 @@
         const msg = payload.toString();
         log(topic + ' : ' + msg, true);
         if (topic === DEVICE_STATUS_TOPIC()) { onDeviceStatus(msg); }
+        if (isTplTopic(cfg.topic) && topic === DEVICE_DATA_TOPIC()) { onDeviceStatus(msg); }
         parseTimerResponse(msg);
         parseStatus(msg);
       });
