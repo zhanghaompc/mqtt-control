@@ -2438,6 +2438,8 @@
         $("password").placeholder = "输入 mqttyyc 密码（仅存本机）";
         cfg.username = "zhanghaompc@gmail.com";
         cfg.password = "";
+        // 本预设对应 ESP8266 固件；模板主题模式下类型只影响显示文案
+        $("devType").value = "esp8266";
         // 主题为空或仍是占位符时，直接填本项目固件的模板前缀
         const curTopic = ($("topic").value || "").trim();
         if (!curTopic || curTopic.indexOf("xxxx") !== -1) {
